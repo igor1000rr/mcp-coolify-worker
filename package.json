@@ -1,0 +1,22 @@
+{
+  "name": "mcp-coolify-worker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MCP-сервер для управления Coolify через Cursor / Claude.ai. Bearer auth.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.18.0",
+    "agents": "^0.0.95",
+    "hono": "^4.7.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250121.0",
+    "typescript": "^5.7.3",
+    "wrangler": "^3.103.0"
+  }
+}
