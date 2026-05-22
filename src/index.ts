@@ -5,12 +5,16 @@
  * по любому из них — обычно /sse стабильнее, проверено на mcp-gh-worker.
  *
  * Авторизация:
- *  - Сам Worker защищён Bearer-токеном (MCP_AUTH_TOKEN).
- *    Cursor шлёт его в Authorization header: "Bearer <token>".
+ *  - Сам Worker защищён Bearer-токеном (MCP_AUTH_TOKEN). Cursor шлёт его
+ *    в Authorization header: "Bearer <token>".
  *  - Worker ходит на Coolify с COOLIFY_TOKEN (Bearer) на COOLIFY_BASE_URL.
  *
  * Coolify API префикс: <BASE_URL>/api/v1/*
- * Документация: https://coolify.io/docs/api-reference/api/operations/
+ * Документация: https://coolify.io/docs/api-reference
+ *
+ * Набор тулзов: 60+ покрывает все endpoints документированного API
+ * (general/teams/servers/projects/keys/applications/databases/services/
+ * deployments/resources) + общий fallback `coolify_api_call`.
  */
 
 import { McpAgent } from "agents/mcp";
@@ -25,17 +29,17 @@ interface Env {
   MCP_OBJECT: DurableObjectNamespace;
 }
 
-/* ────────────────────────────────────────────────────────────────────────── */
-/*  Coolify MCP — Durable Object                                              */
-/* ────────────────────────────────────────────────────────────────────────── */
+/* ============================================================================ */
+/*  Coolify MCP — Durable Object                                                */
+/* ============================================================================ */
 
 export class CoolifyMCP extends McpAgent<Env> {
   server = new McpServer({
     name: "coolify",
-    version: "1.0.0",
+    version: "2.0.0",
   });
 
-  /** Общий хелпер для Coolify REST. Возвращает {ok,data} или {ok:false,error}. */
+  /** Общий хелпер для Coolify REST. */
   private async call(
     path: string,
     init: RequestInit = {},
@@ -65,7 +69,6 @@ export class CoolifyMCP extends McpAgent<Env> {
     }
   }
 
-  /** Стандартный success-ответ для MCP. */
   private ok(data: unknown) {
     return {
       content: [
@@ -74,7 +77,6 @@ export class CoolifyMCP extends McpAgent<Env> {
     };
   }
 
-  /** Стандартный error-ответ для MCP. */
   private err(msg: string, status?: number) {
     return {
       content: [
@@ -86,154 +88,269 @@ export class CoolifyMCP extends McpAgent<Env> {
 
   async init() {
     const s = this.server;
+    const call = this.call.bind(this);
+    const ok = this.ok.bind(this);
+    const err = this.err.bind(this);
+    const wrap = async (r: Awaited<ReturnType<typeof this.call>>) =>
+      r.ok ? ok(r.data) : err(r.error ?? "unknown", r.status);
 
-    /* ─────────────── Health / Info ─────────────── */
+    /* ===================== General / Info ===================== */
+
+    s.tool("get_version", {}, async () => wrap(await call("/version")));
+
+    s.tool("healthcheck", {}, async () => wrap(await call("/healthcheck")));
 
     s.tool(
-      "health_check",
+      "server_health",
       {},
       async () => {
         const base = (this.env.COOLIFY_BASE_URL || "").replace(/\/$/, "");
         try {
           const res = await fetch(`${base}/api/health`);
           const text = await res.text();
-          return this.ok({ status: res.status, body: text });
+          return ok({ status: res.status, body: text });
         } catch (e) {
-          return this.err(e instanceof Error ? e.message : String(e));
+          return err(e instanceof Error ? e.message : String(e));
         }
       },
     );
 
-    s.tool(
-      "list_teams",
-      {},
-      async () => {
-        const r = await this.call("/teams");
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
-    );
+    s.tool("enable_api", {}, async () => wrap(await call("/enable")));
+    s.tool("disable_api", {}, async () => wrap(await call("/disable")));
 
-    /* ─────────────── Servers ─────────────── */
+    /* ===================== Resources (overview) ===================== */
 
     s.tool(
-      "list_servers",
+      "list_resources",
       {},
-      async () => {
-        const r = await this.call("/servers");
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async () => wrap(await call("/resources")),
     );
 
+    /* ===================== Teams ===================== */
+
+    s.tool("list_teams", {}, async () => wrap(await call("/teams")));
+    s.tool(
+      "get_team",
+      { id: z.string().describe("ID команды (число или UUID)") },
+      async ({ id }) => wrap(await call(`/teams/${id}`)),
+    );
+    s.tool(
+      "get_team_members",
+      { id: z.string() },
+      async ({ id }) => wrap(await call(`/teams/${id}/members`)),
+    );
+    s.tool("get_current_team", {}, async () => wrap(await call("/teams/current")));
+    s.tool("get_current_team_members", {}, async () => wrap(await call("/teams/current/members")));
+
+    /* ===================== Servers ===================== */
+
+    s.tool("list_servers", {}, async () => wrap(await call("/servers")));
     s.tool(
       "get_server",
-      { uuid: z.string().describe("UUID сервера") },
-      async ({ uuid }) => {
-        const r = await this.call(`/servers/${uuid}`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/servers/${uuid}`)),
     );
-
     s.tool(
       "server_resources",
-      { uuid: z.string().describe("UUID сервера") },
-      async ({ uuid }) => {
-        const r = await this.call(`/servers/${uuid}/resources`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/servers/${uuid}/resources`)),
     );
-
-    /* ─────────────── Projects ─────────────── */
-
     s.tool(
-      "list_projects",
-      {},
-      async () => {
-        const r = await this.call("/projects");
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
+      "server_domains",
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/servers/${uuid}/domains`)),
+    );
+    s.tool(
+      "validate_server",
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/servers/${uuid}/validate`)),
+    );
+    s.tool(
+      "create_server",
+      {
+        name: z.string(),
+        description: z.string().optional(),
+        ip: z.string().describe("IP-адрес сервера"),
+        port: z.number().int().default(22),
+        user: z.string().default("root"),
+        private_key_uuid: z.string().describe("UUID SSH-ключа из list_private_keys"),
+        is_build_server: z.boolean().optional(),
+        instant_validate: z.boolean().optional(),
       },
+      async (body) =>
+        wrap(await call("/servers", { method: "POST", body: JSON.stringify(body) })),
+    );
+    s.tool(
+      "update_server",
+      {
+        uuid: z.string(),
+        body: z.record(z.string(), z.unknown()).describe("Поля для PATCH (name, description, ip, port, user, etc.)"),
+      },
+      async ({ uuid, body }) =>
+        wrap(await call(`/servers/${uuid}`, { method: "PATCH", body: JSON.stringify(body) })),
+    );
+    s.tool(
+      "delete_server",
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/servers/${uuid}`, { method: "DELETE" })),
     );
 
+    /* ===================== Projects ===================== */
+
+    s.tool("list_projects", {}, async () => wrap(await call("/projects")));
     s.tool(
       "get_project",
-      { uuid: z.string().describe("UUID проекта") },
-      async ({ uuid }) => {
-        const r = await this.call(`/projects/${uuid}`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/projects/${uuid}`)),
     );
-
-    /* ─────────────── Applications ─────────────── */
-
     s.tool(
-      "list_applications",
-      {},
-      async () => {
-        const r = await this.call("/applications");
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
+      "get_project_environment",
+      {
+        uuid: z.string().describe("UUID проекта"),
+        environment: z.string().describe("Имя или UUID окружения (production / staging / etc.)"),
       },
+      async ({ uuid, environment }) =>
+        wrap(await call(`/projects/${uuid}/${encodeURIComponent(environment)}`)),
+    );
+    s.tool(
+      "create_project",
+      {
+        name: z.string(),
+        description: z.string().optional(),
+      },
+      async (body) =>
+        wrap(await call("/projects", { method: "POST", body: JSON.stringify(body) })),
+    );
+    s.tool(
+      "update_project",
+      {
+        uuid: z.string(),
+        name: z.string().optional(),
+        description: z.string().optional(),
+      },
+      async ({ uuid, ...body }) =>
+        wrap(await call(`/projects/${uuid}`, { method: "PATCH", body: JSON.stringify(body) })),
+    );
+    s.tool(
+      "delete_project",
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/projects/${uuid}`, { method: "DELETE" })),
     );
 
+    /* ===================== Private Keys ===================== */
+
+    s.tool("list_private_keys", {}, async () => wrap(await call("/security/keys")));
+    s.tool(
+      "get_private_key",
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/security/keys/${uuid}`)),
+    );
+    s.tool(
+      "create_private_key",
+      {
+        name: z.string(),
+        description: z.string().optional(),
+        private_key: z.string().describe("Приватный SSH-ключ (включая BEGIN/END строки)"),
+      },
+      async (body) =>
+        wrap(await call("/security/keys", { method: "POST", body: JSON.stringify(body) })),
+    );
+    s.tool(
+      "update_private_key",
+      {
+        uuid: z.string(),
+        name: z.string().optional(),
+        description: z.string().optional(),
+        private_key: z.string().optional(),
+      },
+      async (body) =>
+        wrap(await call("/security/keys", { method: "PATCH", body: JSON.stringify(body) })),
+    );
+    s.tool(
+      "delete_private_key",
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/security/keys/${uuid}`, { method: "DELETE" })),
+    );
+
+    /* ===================== Applications: read + control ===================== */
+
+    s.tool("list_applications", {}, async () => wrap(await call("/applications")));
     s.tool(
       "get_application",
-      { uuid: z.string().describe("UUID приложения") },
-      async ({ uuid }) => {
-        const r = await this.call(`/applications/${uuid}`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/applications/${uuid}`)),
     );
-
     s.tool(
       "start_application",
       { uuid: z.string() },
-      async ({ uuid }) => {
-        const r = await this.call(`/applications/${uuid}/start`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid }) => wrap(await call(`/applications/${uuid}/start`)),
     );
-
     s.tool(
       "stop_application",
       { uuid: z.string() },
-      async ({ uuid }) => {
-        const r = await this.call(`/applications/${uuid}/stop`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid }) => wrap(await call(`/applications/${uuid}/stop`)),
     );
-
     s.tool(
       "restart_application",
       { uuid: z.string() },
-      async ({ uuid }) => {
-        const r = await this.call(`/applications/${uuid}/restart`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid }) => wrap(await call(`/applications/${uuid}/restart`)),
     );
-
     s.tool(
       "deploy_application",
       {
-        uuid: z.string().describe("UUID приложения"),
-        force: z.boolean().default(false).describe("Forced rebuild без кэша"),
+        uuid: z.string(),
+        force: z.boolean().default(false).describe("Force rebuild без кэша"),
       },
-      async ({ uuid, force }) => {
-        const r = await this.call(`/deploy?uuid=${encodeURIComponent(uuid)}&force=${force}`, {
-          method: "POST",
-        });
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
+      async ({ uuid, force }) =>
+        wrap(await call(`/deploy?uuid=${encodeURIComponent(uuid)}&force=${force}`, { method: "POST" })),
+    );
+    s.tool(
+      "deploy_by_tag",
+      {
+        tag: z.string().describe("Tag или список UUID через запятую"),
+        force: z.boolean().default(false),
       },
+      async ({ tag, force }) =>
+        wrap(await call(`/deploy?tag=${encodeURIComponent(tag)}&force=${force}`, { method: "POST" })),
+    );
+    s.tool(
+      "update_application",
+      {
+        uuid: z.string(),
+        body: z.record(z.string(), z.unknown()).describe("Поля для PATCH (git_branch, ports_exposes, fqdn, build_pack, etc.)"),
+      },
+      async ({ uuid, body }) =>
+        wrap(await call(`/applications/${uuid}`, { method: "PATCH", body: JSON.stringify(body) })),
+    );
+    s.tool(
+      "delete_application",
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/applications/${uuid}`, { method: "DELETE" })),
     );
 
-    /* ─────────────── Application Envs ─────────────── */
+    /* ===================== Applications: create ===================== */
+
+    s.tool(
+      "create_application",
+      {
+        source: z
+          .enum(["public", "private-deploy-key", "private-github-app", "dockerfile", "dockerimage", "dockercompose"])
+          .describe("Тип источника"),
+        params: z.record(z.string(), z.unknown()).describe(
+          "Тело запроса — поля зависят от source. Обязательные всегда: project_uuid, server_uuid, environment_name. Для public: git_repository, git_branch, build_pack. Для dockerimage: docker_registry_image_name, docker_registry_image_tag. Для dockerfile: dockerfile (содержимое). См. https://coolify.io/docs/api-reference",
+        ),
+      },
+      async ({ source, params }) =>
+        wrap(await call(`/applications/${source}`, { method: "POST", body: JSON.stringify(params) })),
+    );
+
+    /* ===================== Applications: envs ===================== */
 
     s.tool(
       "list_application_envs",
       { uuid: z.string() },
-      async ({ uuid }) => {
-        const r = await this.call(`/applications/${uuid}/envs`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid }) => wrap(await call(`/applications/${uuid}/envs`)),
     );
-
     s.tool(
       "create_application_env",
       {
@@ -242,16 +359,13 @@ export class CoolifyMCP extends McpAgent<Env> {
         value: z.string(),
         is_preview: z.boolean().default(false),
         is_build_time: z.boolean().default(false),
+        is_literal: z.boolean().optional(),
+        is_multiline: z.boolean().optional(),
+        is_shown_once: z.boolean().optional(),
       },
-      async ({ uuid, key, value, is_preview, is_build_time }) => {
-        const r = await this.call(`/applications/${uuid}/envs`, {
-          method: "POST",
-          body: JSON.stringify({ key, value, is_preview, is_build_time }),
-        });
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid, ...body }) =>
+        wrap(await call(`/applications/${uuid}/envs`, { method: "POST", body: JSON.stringify(body) })),
     );
-
     s.tool(
       "update_application_env",
       {
@@ -260,177 +374,197 @@ export class CoolifyMCP extends McpAgent<Env> {
         value: z.string(),
         is_preview: z.boolean().default(false),
         is_build_time: z.boolean().default(false),
+        is_literal: z.boolean().optional(),
+        is_multiline: z.boolean().optional(),
+        is_shown_once: z.boolean().optional(),
       },
-      async ({ uuid, key, value, is_preview, is_build_time }) => {
-        const r = await this.call(`/applications/${uuid}/envs`, {
-          method: "PATCH",
-          body: JSON.stringify({ key, value, is_preview, is_build_time }),
-        });
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid, ...body }) =>
+        wrap(await call(`/applications/${uuid}/envs`, { method: "PATCH", body: JSON.stringify(body) })),
     );
-
+    s.tool(
+      "update_application_envs_bulk",
+      {
+        uuid: z.string(),
+        data: z
+          .array(
+            z.object({
+              key: z.string(),
+              value: z.string(),
+              is_preview: z.boolean().optional(),
+              is_build_time: z.boolean().optional(),
+              is_literal: z.boolean().optional(),
+              is_multiline: z.boolean().optional(),
+              is_shown_once: z.boolean().optional(),
+            }),
+          )
+          .describe("Массив переменных для батч update/create"),
+      },
+      async ({ uuid, data }) =>
+        wrap(
+          await call(`/applications/${uuid}/envs/bulk`, {
+            method: "PATCH",
+            body: JSON.stringify({ data }),
+          }),
+        ),
+    );
     s.tool(
       "delete_application_env",
       {
-        uuid: z.string().describe("UUID приложения"),
-        env_uuid: z.string().describe("UUID переменной окружения"),
+        uuid: z.string(),
+        env_uuid: z.string(),
       },
-      async ({ uuid, env_uuid }) => {
-        const r = await this.call(`/applications/${uuid}/envs/${env_uuid}`, {
-          method: "DELETE",
-        });
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid, env_uuid }) =>
+        wrap(await call(`/applications/${uuid}/envs/${env_uuid}`, { method: "DELETE" })),
     );
 
-    /* ─────────────── Services ─────────────── */
+    /* ===================== Services ===================== */
 
-    s.tool(
-      "list_services",
-      {},
-      async () => {
-        const r = await this.call("/services");
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
-    );
-
+    s.tool("list_services", {}, async () => wrap(await call("/services")));
     s.tool(
       "get_service",
       { uuid: z.string() },
-      async ({ uuid }) => {
-        const r = await this.call(`/services/${uuid}`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid }) => wrap(await call(`/services/${uuid}`)),
     );
-
     s.tool(
       "start_service",
       { uuid: z.string() },
-      async ({ uuid }) => {
-        const r = await this.call(`/services/${uuid}/start`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid }) => wrap(await call(`/services/${uuid}/start`)),
     );
-
     s.tool(
       "stop_service",
       { uuid: z.string() },
-      async ({ uuid }) => {
-        const r = await this.call(`/services/${uuid}/stop`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid }) => wrap(await call(`/services/${uuid}/stop`)),
     );
-
     s.tool(
       "restart_service",
       { uuid: z.string() },
-      async ({ uuid }) => {
-        const r = await this.call(`/services/${uuid}/restart`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid }) => wrap(await call(`/services/${uuid}/restart`)),
     );
-
-    /* ─────────────── Databases ─────────────── */
-
     s.tool(
-      "list_databases",
-      {},
-      async () => {
-        const r = await this.call("/databases");
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
+      "create_service",
+      {
+        type: z.string().describe("Тип сервиса, например 'umami', 'plausible', 'directus'. Список в docs/services"),
+        project_uuid: z.string(),
+        server_uuid: z.string(),
+        environment_name: z.string().default("production"),
+        name: z.string().optional(),
+        description: z.string().optional(),
+        instant_deploy: z.boolean().optional(),
       },
+      async (body) =>
+        wrap(await call("/services", { method: "POST", body: JSON.stringify(body) })),
+    );
+    s.tool(
+      "delete_service",
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/services/${uuid}`, { method: "DELETE" })),
     );
 
+    /* ===================== Databases ===================== */
+
+    s.tool("list_databases", {}, async () => wrap(await call("/databases")));
     s.tool(
       "get_database",
       { uuid: z.string() },
-      async ({ uuid }) => {
-        const r = await this.call(`/databases/${uuid}`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid }) => wrap(await call(`/databases/${uuid}`)),
     );
-
     s.tool(
       "start_database",
       { uuid: z.string() },
-      async ({ uuid }) => {
-        const r = await this.call(`/databases/${uuid}/start`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid }) => wrap(await call(`/databases/${uuid}/start`)),
     );
-
     s.tool(
       "stop_database",
       { uuid: z.string() },
-      async ({ uuid }) => {
-        const r = await this.call(`/databases/${uuid}/stop`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      async ({ uuid }) => wrap(await call(`/databases/${uuid}/stop`)),
     );
-
     s.tool(
       "restart_database",
       { uuid: z.string() },
-      async ({ uuid }) => {
-        const r = await this.call(`/databases/${uuid}/restart`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
+      async ({ uuid }) => wrap(await call(`/databases/${uuid}/restart`)),
+    );
+    s.tool(
+      "update_database",
+      {
+        uuid: z.string(),
+        body: z.record(z.string(), z.unknown()),
       },
+      async ({ uuid, body }) =>
+        wrap(await call(`/databases/${uuid}`, { method: "PATCH", body: JSON.stringify(body) })),
+    );
+    s.tool(
+      "delete_database",
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/databases/${uuid}`, { method: "DELETE" })),
+    );
+    s.tool(
+      "create_database",
+      {
+        engine: z
+          .enum(["postgresql", "mysql", "mariadb", "mongodb", "redis", "keydb", "dragonfly", "clickhouse"])
+          .describe("Тип БД"),
+        params: z.record(z.string(), z.unknown()).describe(
+          "Тело POST. Обязательные всегда: project_uuid, server_uuid, environment_name. Опциональные: name, description, image, postgres_user, postgres_password, postgres_db (и аналоги для других БД), public_port, is_public, instant_deploy. См. docs/api-reference/databases",
+        ),
+      },
+      async ({ engine, params }) =>
+        wrap(await call(`/databases/${engine}`, { method: "POST", body: JSON.stringify(params) })),
     );
 
-    /* ─────────────── Deployments ─────────────── */
+    /* ===================== Deployments ===================== */
 
     s.tool(
       "list_deployments",
-      {
-        uuid: z.string().optional().describe("UUID приложения, опционально — если не задан, все"),
-      },
-      async ({ uuid }) => {
-        const path = uuid ? `/deployments/applications/${uuid}` : "/deployments";
-        const r = await this.call(path);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      {},
+      async () => wrap(await call("/deployments")),
     );
-
     s.tool(
       "get_deployment",
-      { uuid: z.string().describe("UUID деплоя") },
-      async ({ uuid }) => {
-        const r = await this.call(`/deployments/${uuid}`);
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
-      },
+      { uuid: z.string() },
+      async ({ uuid }) => wrap(await call(`/deployments/${uuid}`)),
     );
 
-    /* ─────────────── Private keys (read-only) ─────────────── */
+    /* ===================== Generic API call (fallback) ===================== */
 
     s.tool(
-      "list_private_keys",
-      {},
-      async () => {
-        const r = await this.call("/security/keys");
-        return r.ok ? this.ok(r.data) : this.err(r.error ?? "unknown", r.status);
+      "coolify_api_call",
+      {
+        method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]).default("GET"),
+        path: z.string().describe("Путь без префикса /api/v1, например '/applications' или '/teams/current'"),
+        body: z.record(z.string(), z.unknown()).optional().describe("JSON body для POST/PUT/PATCH"),
+        query: z.record(z.string(), z.string()).optional().describe("Query параметры"),
+      },
+      async ({ method, path, body, query }) => {
+        let p = path.startsWith("/") ? path : `/${path}`;
+        if (query && Object.keys(query).length > 0) {
+          const qs = new URLSearchParams(query).toString();
+          p += (p.includes("?") ? "&" : "?") + qs;
+        }
+        return wrap(
+          await call(p, {
+            method,
+            body: body && ["POST", "PUT", "PATCH"].includes(method) ? JSON.stringify(body) : undefined,
+          }),
+        );
       },
     );
   }
 }
 
-/* ────────────────────────────────────────────────────────────────────────── */
-/*  HTTP-роутер: проверяет Bearer и проксирует на Durable Object              */
-/* ────────────────────────────────────────────────────────────────────────── */
+/* ============================================================================ */
+/*  HTTP-роутер: проверяет Bearer и проксирует на Durable Object                */
+/* ============================================================================ */
 
 const app = new Hono<{ Bindings: Env }>();
 
-// Корневая страница — для проверки что воркер живой
 app.get("/", (c) =>
   c.text(
-    "mcp-coolify-worker is up.\n\nEndpoints:\n  /sse  — MCP SSE transport\n  /mcp  — MCP Streamable HTTP transport\n\nAuth: Authorization: Bearer <MCP_AUTH_TOKEN>\n",
+    "mcp-coolify-worker v2.0.0 is up.\n\nEndpoints:\n  /sse      MCP SSE transport\n  /mcp      MCP Streamable HTTP transport\n  /healthz  liveness probe (no auth)\n\nAuth: Authorization: Bearer <MCP_AUTH_TOKEN>\n",
   ),
 );
 
-// Health-check без авторизации, чтобы можно было curl'ом проверить
-app.get("/healthz", (c) => c.json({ ok: true, service: "mcp-coolify-worker" }));
+app.get("/healthz", (c) => c.json({ ok: true, service: "mcp-coolify-worker", version: "2.0.0" }));
 
-// Bearer-guard для /sse и /mcp
 async function requireBearer(req: Request, env: Env): Promise<Response | null> {
   const auth = req.headers.get("Authorization") || "";
   const expected = `Bearer ${env.MCP_AUTH_TOKEN}`;
@@ -444,7 +578,6 @@ export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
 
-    // SSE и Streamable HTTP — оба требуют Bearer
     if (url.pathname === "/sse" || url.pathname.startsWith("/sse/")) {
       const guard = await requireBearer(req, env);
       if (guard) return guard;
@@ -456,7 +589,6 @@ export default {
       return CoolifyMCP.serve("/mcp").fetch(req, env, ctx);
     }
 
-    // Всё остальное — через Hono (корень, healthz)
     return app.fetch(req, env, ctx);
   },
 };
